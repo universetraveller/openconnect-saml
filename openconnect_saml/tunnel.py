@@ -41,8 +41,10 @@ def run(command, cookie, *, elevation=(), on_pid=None, on_connect=None):
     try:
         # Resolve before sudo/doas can replace PATH (e.g. Homebrew installs).
         command = [shutil.which(command[0]) or command[0], *command[1:]]
+        # -I ignores PYTHONDONTWRITEBYTECODE. Keep sudo from creating a
+        # root-owned __pycache__ in the user's tool environment.
         proc = subprocess.Popen(  # nosec - command is an argument list, not shell code
-            [*elevation, sys.executable, "-I", str(Path(__file__).resolve()), *command],
+            [*elevation, sys.executable, "-I", "-B", str(Path(__file__).resolve()), *command],
             stdin=subprocess.PIPE,
         )
         try:
