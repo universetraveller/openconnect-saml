@@ -36,7 +36,7 @@ trailing-whitespace / EOL / merge-conflict-marker hygiene. If a
 hook auto-fixes something, `git add` the result and re-commit.
 
 Everything green? Push. CI re-runs the same matrix on
-`ubuntu-latest, 3.10/3.11/3.12/3.13` plus `windows-latest, 3.12`
+`ubuntu-latest`, Python 3.10 to 3.15, plus `windows-latest, 3.12`
 (see `.github/workflows/test.yml`).
 
 ## How to file a useful issue
@@ -98,6 +98,23 @@ If you ever need to backport to v0.22.x after main has moved to
 v0.23+: branch from the `v0.22.5` tag at that moment, fix, tag the
 patch (`v0.22.6`), push the tag, delete the temporary branch. No
 standing per-version branches.
+
+## Windows pitfalls
+
+Windows is only covered by the GitHub Actions matrix, and it is the job
+that fails when a local Linux run is green. Things that have broken it:
+
+- POSIX-only standard library modules (`termios`, `tty`, `fcntl`, `pwd`,
+  `grp`, `pty`): import them lazily or inside
+  `if sys.platform != "win32"`.
+- `pgrep`, `ip`, `iptables`, `pfctl` do not exist on Windows: callers
+  must catch `FileNotFoundError` and degrade.
+- `/proc`, `/etc/`, `/var/run/` paths: wrap in `Path(...).exists()` or
+  `try: ... except OSError`.
+- `signal.SIGUSR1` and `signal.SIGKILL` are not available: use
+  `signal.SIGTERM` and `process.terminate()`.
+- File mode bits (`os.chmod(..., 0o600)`) are ignored: a test that
+  asserts on them needs `@pytest.mark.skipif(sys.platform == "win32", ...)`.
 
 ## Release flow (manual)
 

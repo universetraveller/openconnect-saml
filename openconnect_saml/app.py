@@ -1,5 +1,7 @@
 import asyncio
 import getpass
+import importlib.util
+import ipaddress
 import json
 import logging
 import os
@@ -69,6 +71,37 @@ def _read_password(prompt: str) -> str:
     return line.rstrip("\r\n")
 
 
+def _tls_error_message(exc, ssl_legacy: bool) -> str:
+    """Explain a TLS failure of the SAML auth phase and name the option that helps."""
+    if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+        # Most users hit this with self-signed corporate gateways. Point
+        # them at the wrapper-only flag rather than letting the bare
+        # SSLError trail off into "unable to get local issuer certificate".
+        return (
+            "TLS verification failed against the gateway during the SAML "
+            "auth phase. If the gateway uses a self-signed or "
+            "internal-CA certificate, retry with `--no-cert-check` "
+            "(BEFORE any `--` separator). The cert hash is still pinned "
+            "via openconnect's `--servercert` so the bypass only affects "
+            "the requests-side SAML handshake."
+        )
+    if ssl_legacy:
+        return (
+            "The TLS handshake with the gateway failed during the SAML auth "
+            "phase, even with `--ssl-legacy`. This is not a certificate "
+            "problem, so `--no-cert-check` will not help. Run `openssl "
+            "s_client -connect HOST:443` to see which protocol versions and "
+            "ciphers the gateway offers."
+        )
+    return (
+        "The TLS handshake with the gateway failed during the SAML auth "
+        "phase. This is not a certificate problem, so `--no-cert-check` "
+        "will not help. The gateway probably only offers ciphers or "
+        "renegotiation that Python refuses by default: retry with "
+        "`--ssl-legacy` (BEFORE any `--` separator)."
+    )
+
+
 def run(args):
     configure_logger(logging.getLogger(), args.log_level)
 
@@ -100,18 +133,7 @@ def run(args):
         )
         return _bail(3)
     except SSLError as exc:
-        # Most users hit this with self-signed corporate gateways. Point
-        # them at the wrapper-only flag rather than letting the bare
-        # SSLError trail off into "unable to get local issuer certificate".
-        logger.error(
-            "TLS verification failed against the gateway during the SAML "
-            "auth phase. If the gateway uses a self-signed or "
-            "internal-CA certificate, retry with `--no-cert-check` "
-            "(BEFORE any `--` separator). The cert hash is still pinned "
-            "via openconnect's `--servercert` so the bypass only affects "
-            "the requests-side SAML handshake.",
-            error=str(exc),
-        )
+        logger.error(_tls_error_message(exc, getattr(args, "ssl_legacy", False)), error=str(exc))
         return _bail(4)
     except HTTPError as exc:
         logger.error(f"Request error: {exc}")
@@ -180,6 +202,12 @@ def run(args):
             user=username,
         )
 
+    cert = getattr(args, "cert", None)
+    cert_key = getattr(args, "cert_key", None)
+    if profile is not None:
+        cert = cert or profile.cert
+        cert_key = cert_key or profile.cert_key
+
     if reconnect:
         return _run_with_reconnect(
             args,
@@ -192,6 +220,8 @@ def run(args):
             no_routes=no_routes,
             killswitch=killswitch,
             tracker=tracker,
+            cert=cert,
+            cert_key=cert_key,
         )
 
     if notify:
@@ -203,12 +233,6 @@ def run(args):
         tracker.start()
 
     detach = getattr(args, "detach", False)
-
-    cert = getattr(args, "cert", None)
-    cert_key = getattr(args, "cert_key", None)
-    if profile is not None:
-        cert = cert or profile.cert
-        cert_key = cert_key or profile.cert_key
 
     detached_started = False
     try:
@@ -280,7 +304,10 @@ def _connect_with_token_refresh(args, cfg, auth_response, selected_profile, **kw
             *(args.openconnect_args or []),
         ]
         options.setdefault(
-            "reuse_session", cfg.token_cache and not getattr(args, "no_token_cache", False)
+            "reuse_session",
+            cfg.token_cache
+            and not getattr(args, "strap", False)
+            and not getattr(args, "no_token_cache", False),
         )
         controlled = (
             os.name == "posix" and options["reuse_session"] and not options.get("detach", False)
@@ -425,6 +452,8 @@ def _run_with_reconnect(
     no_routes=None,
     killswitch=None,
     tracker=None,
+    cert=None,
+    cert_key=None,
 ):
     """Run openconnect with automatic reconnection on failure."""
     import time
@@ -457,6 +486,9 @@ def _run_with_reconnect(
                     routes=routes,
                     no_routes=no_routes,
                     useragent=getattr(args, "useragent", None),
+                    cert=cert,
+                    cert_key=cert_key,
+                    no_cert_check=getattr(args, "no_cert_check", False),
                 )
             except KeyboardInterrupt:
                 logger.warning("CTRL-C pressed, stopping reconnect loop")
@@ -699,6 +731,44 @@ def configure_totp_provider(args, cfg, credentials) -> None:
         logger.info("Using 2FAuth TOTP provider")
 
 
+def _select_credentials(cfg, user):
+    """The account to log in with: ``user`` (``--user`` or the profile's own
+    username) if given, else the top-level ``[credentials]``."""
+    if cfg.credentials and user in (None, "", cfg.credentials.username):
+        return cfg.credentials
+    return Credentials(user) if user else None
+
+
+def _ensure_totp_secret(credentials, totp_source, user) -> bool:
+    """Ask for a TOTP secret when the local source has none on file.
+
+    Empty input is remembered as an opt-out (``totp_source = "none"``) so
+    reconnects and later runs do not ask again. A secret that is stored but
+    cannot be used is never deleted or replaced here. Returns True if the
+    credentials were changed.
+    """
+    if (
+        not credentials
+        or totp_source
+        in ("none", "bitwarden", "1password", "pass", "2fauth", "keepassxc", "prompt")
+        or credentials.totp
+    ):
+        return False
+    if credentials.has_stored_totp_secret():
+        logger.error("Continuing without a TOTP code because the stored secret could not be used.")
+        return False
+    entered = _read_password(prompt=f"TOTP secret (leave blank if not required) ({user}): ")
+    if entered.strip():
+        credentials.totp = entered.strip()
+    else:
+        logger.info(
+            "Empty TOTP entered, disabling TOTP prompts for this account "
+            "(set --totp-source local manually to re-enable)."
+        )
+        credentials.totp_source = "none"
+    return True
+
+
 async def _run(args, cfg, *, force_auth=False, profile_override=None):
     # Handle --reset-credentials
     if getattr(args, "reset_credentials", False):
@@ -711,7 +781,6 @@ async def _run(args, cfg, *, force_auth=False, profile_override=None):
             logger.error("--reset-credentials requires --user")
         raise ValueError("Credentials reset complete", 0)
 
-    credentials = None
     profile_name = getattr(args, "profile_name", None)
     profile_config = cfg.get_profile(profile_name) if profile_name else None
     profile_credentials = profile_config.credentials if profile_config else None
@@ -720,10 +789,8 @@ async def _run(args, cfg, *, force_auth=False, profile_override=None):
     )
     if profile_credentials and (not args.user or args.user == profile_credentials.username):
         credentials = profile_credentials
-    elif args.user and (not cfg.credentials or args.user != cfg.credentials.username):
-        credentials = Credentials(args.user)
-    elif cfg.credentials:
-        credentials = cfg.credentials
+    else:
+        credentials = _select_credentials(cfg, args.user)
 
     if profile_override is not None:
         selected_profile = config.HostProfile(
@@ -807,14 +874,21 @@ async def _run(args, cfg, *, force_auth=False, profile_override=None):
                 profile=getattr(args, "profile_name", None),
             )
 
-    if credentials:
+    strap = getattr(args, "strap", False)
+    if strap and importlib.util.find_spec("cryptography") is None:
+        raise ValueError(
+            "--strap needs the 'cryptography' package: pip install 'openconnect-saml[strap]'", 21
+        )
+
+    if credentials and (not profile_name or cfg.credentials is None):
         cfg.credentials = credentials
     key = token_cache.cache_key(
         selected_profile,
         credentials.username if credentials else "",
         getattr(args, "profile_name", None),
     )
-    cache_enabled = cfg.token_cache and not getattr(args, "no_token_cache", False)
+    # STRAP binds the cookie to a fresh private key for this invocation.
+    cache_enabled = cfg.token_cache and not strap and not getattr(args, "no_token_cache", False)
     args._token_cache_key = key if cache_enabled else None
     if getattr(args, "forget_token", False):
         token_cache.delete(key)
@@ -841,44 +915,16 @@ async def _run(args, cfg, *, force_auth=False, profile_override=None):
         selected_profile = config.HostProfile(saved_session.vpn_url, "", "")
         logger.info("Trying saved VPN session")
     else:
-        if credentials and not username_only and not credentials.password:
-            credentials.password = _read_password(prompt=f"Password ({args.user}): ")
-            cfg.credentials = credentials
-
         if not username_only:
+            if credentials and not credentials.password:
+                credentials.password = _read_password(prompt=f"Password ({credentials.username}): ")
             configure_totp_provider(args, cfg, credentials)
-        totp_source = resolve_totp_source(args, credentials)
-
-        # Catch-all: if no provider was configured and no TOTP secret is on file,
-        # ask for one (unless the user explicitly opted out via "none"). When the
-        # user responds with empty input, treat that as opting out so we don't
-        # prompt again on every reconnect / next run (#TOTP-loop).
-        if (
-            credentials
-            and not username_only
-            and totp_source
-            not in ("none", "bitwarden", "1password", "pass", "2fauth", "keepassxc", "prompt")
-            and not credentials.totp
-        ):
-            entered = _read_password(
-                prompt=f"TOTP secret (leave blank if not required) ({args.user}): "
-            )
-            if entered.strip():
-                credentials.totp = entered.strip()
-            else:
-                # Persist the opt-out so subsequent runs / reconnect cycles don't
-                # re-ask. Also clear any stale / corrupt secret previously stored
-                # in the keyring.
-                logger.info(
-                    "Empty TOTP entered — disabling TOTP prompts for this account "
-                    "(set --totp-source local manually to re-enable)."
-                )
-                try:
-                    del credentials.totp
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug("Could not clear stale TOTP from keyring", error=str(exc))
-                credentials.totp_source = "none"
-            cfg.credentials = credentials
+            totp_source = resolve_totp_source(args, credentials)
+            if (
+                _ensure_totp_secret(credentials, totp_source, credentials and credentials.username)
+                and credentials.totp_source == "none"
+            ):
+                args.totp_source = "none"
 
         browser_credentials = credentials
         if username_only:
@@ -905,6 +951,7 @@ async def _run(args, cfg, *, force_auth=False, profile_override=None):
             chrome_executable=getattr(args, "chrome_executable", None),
             chrome_user_data_dir=getattr(args, "chrome_user_data_dir", None)
             or cfg.chrome_user_data_dir,
+            strap=strap,
         )
 
         if credentials and not username_only:
@@ -963,6 +1010,7 @@ def authenticate_to(
     chrome_channel=None,
     chrome_executable=None,
     chrome_user_data_dir=None,
+    strap=False,
 ):
     logger.info("Authenticating to VPN endpoint", name=host.name, address=host.address)
     return Authenticator(
@@ -980,6 +1028,7 @@ def authenticate_to(
         chrome_channel=chrome_channel,
         chrome_executable=chrome_executable,
         chrome_user_data_dir=chrome_user_data_dir,
+        strap=strap,
     ).authenticate(display_mode)
 
 
@@ -1008,6 +1057,95 @@ def _wait_for_tunnel(deadline_seconds: float) -> bool:
         deadline_seconds=deadline_seconds,
     )
     return False
+
+
+# Where distributions install the vpnc-script that openconnect runs by default.
+_VPNC_SCRIPT_PATHS = (
+    "/usr/share/vpnc-scripts/vpnc-script",
+    "/etc/vpnc/vpnc-script",
+    "/usr/libexec/vpnc-scripts/vpnc-script",
+    "/usr/local/share/vpnc-scripts/vpnc-script",
+    "/usr/local/etc/vpnc/vpnc-script",
+    "/usr/local/etc/vpnc-script",
+    "/opt/homebrew/etc/vpnc/vpnc-script",
+    "/opt/homebrew/etc/vpnc-script",
+)
+
+
+def _locate_vpnc_script() -> str | None:
+    for path in _VPNC_SCRIPT_PATHS:
+        if os.path.isfile(path):
+            return path
+    return shutil.which("vpnc-script")
+
+
+def _split_route_env(routes, no_routes) -> list[str]:
+    """Translate CIDRs into the variables a vpnc-script reads its split routes from."""
+    env = []
+    for kind, cidrs in (("INC", routes or []), ("EXC", no_routes or [])):
+        nets = []
+        for cidr in cidrs:
+            try:
+                net = ipaddress.ip_network(cidr, strict=False)
+            except ValueError as exc:
+                raise ValueError(f"Invalid network in --route/--no-route: {exc}") from None
+            # The values end up in a shell command line. A scope id
+            # ("fe80::%eth0") is free text, so it is not accepted.
+            if getattr(net.network_address, "scope_id", None):
+                raise ValueError(f"Invalid network in --route/--no-route: {cidr!r} has a scope id")
+            nets.append(net)
+        v4 = [n for n in nets if n.version == 4]
+        v6 = [n for n in nets if n.version == 6]
+        # With include routes, both families get a count, also when it is 0:
+        # a family without one would keep its default route through the VPN.
+        if v4 or (kind == "INC" and v6):
+            env.append(f"CISCO_SPLIT_{kind}={len(v4)}")
+        for i, net in enumerate(v4):
+            env.append(f"CISCO_SPLIT_{kind}_{i}_ADDR={net.network_address}")
+            env.append(f"CISCO_SPLIT_{kind}_{i}_MASK={net.netmask}")
+            env.append(f"CISCO_SPLIT_{kind}_{i}_MASKLEN={net.prefixlen}")
+        if v6 or (kind == "INC" and v4):
+            env.append(f"CISCO_IPV6_SPLIT_{kind}={len(v6)}")
+        for i, net in enumerate(v6):
+            env.append(f"CISCO_IPV6_SPLIT_{kind}_{i}_ADDR={net.network_address}")
+            env.append(f"CISCO_IPV6_SPLIT_{kind}_{i}_MASKLEN={net.prefixlen}")
+    return env
+
+
+def _apply_split_routes(openconnect_args, routes, no_routes) -> list[str]:
+    """Return ``openconnect_args`` with ``--route`` / ``--no-route`` applied.
+
+    openconnect has no route options of its own: routes are set up by the
+    vpnc-script, which reads them from ``CISCO_SPLIT_*`` variables. Its
+    ``--script`` value is a shell command line, so the variables are put in
+    front of the script there. They replace the lists the gateway pushed.
+    A ``--script`` the user passed is kept and gets the same variables.
+    """
+    env = _split_route_env(routes, no_routes)
+    args = list(openconnect_args)
+    script = None
+    for i, arg in enumerate(args):
+        if arg in ("--script", "-s") and i + 1 < len(args):
+            script = args[i + 1]
+            del args[i : i + 2]
+            break
+        if arg.startswith("--script="):
+            script = arg.split("=", 1)[1]
+            del args[i]
+            break
+    if script is None:
+        located = _locate_vpnc_script()
+        if not located:
+            raise ValueError(
+                "--route/--no-route need the vpnc-script, which was not found. Install "
+                "the vpnc-scripts package or pass its location after `--` as "
+                "`--script /path/to/vpnc-script`."
+            )
+        script = shlex.quote(located)
+    assignments = [
+        f"{name}={shlex.quote(value)}" for name, _, value in (e.partition("=") for e in env)
+    ]
+    return [*args, "--script", " ".join([*assignments, script])]
 
 
 def _run_detached_openconnect(
@@ -1202,12 +1340,15 @@ def run_openconnect(
         # for self-signed gateways: the hash binds to the actual certificate.
         openconnect_args.extend(["--no-system-trust"])
 
-    if routes:
-        for route in routes:
-            openconnect_args.extend(["--route", route])
-    if no_routes:
-        for no_route in no_routes:
-            openconnect_args.extend(["--no-route", no_route])
+    if routes or no_routes:
+        if os.name == "nt":
+            logger.warning("--route/--no-route are not supported on Windows, ignoring them")
+        else:
+            try:
+                openconnect_args = _apply_split_routes(openconnect_args, routes, no_routes)
+            except ValueError as exc:
+                logger.error(str(exc))
+                return 20
 
     if os.name == "nt":
         command_line = ["powershell.exe", "-Command", shlex.join(openconnect_args)]

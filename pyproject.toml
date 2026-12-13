@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "openconnect-saml"
-version = "0.25.0"
+version = "0.26.0"
 description = "OpenConnect wrapper with Azure AD (SAML) SSO support for Cisco SSL-VPNs"
 readme = "README.md"
 license = "GPL-3.0-or-later"
@@ -24,6 +24,8 @@ classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: System :: Networking",
 ]
 dependencies = [
@@ -32,7 +34,6 @@ dependencies = [
     "keyring",
     "lxml",
     "prompt-toolkit",
-    "pyotp",
     "pysocks",
     "pyxdg",
     "requests>=2.33.0",
@@ -54,8 +55,13 @@ fido2 = [
 tui = [
     "rich>=13.0",
 ]
+strap = [
+    "cryptography",
+]
 dev = [
     "pytest>=8.0",
+    # Only used by the tests to cross-check the built-in TOTP implementation.
+    "pyotp",
     "pytest-asyncio>=1.0",
     "pytest-cov>=5.0",
     "pytest-httpserver>=1.0",

@@ -59,7 +59,136 @@ and return without confirming tunnel startup.
 - Legacy `[default_profile]` accepts the `server` spelling from older documentation;
   saved configs retain `address`, and named profiles continue to use `server`.
 
+## [0.26.0] – 2026-12-10
+
+### Security
+
+- **Cookie values from the Qt browser are no longer written to the
+  DEBUG log.** With `--log-level DEBUG` every cookie the embedded
+  browser reported, including the SSO token cookie, was logged with its
+  value. Only the cookie name is logged now. If you shared a DEBUG log
+  of a Qt-browser login made with 0.25.0 or earlier, treat the session
+  it shows as exposed (it expires with the VPN session).
+- The VPN session token is no longer part of the printable form of the
+  authentication result, so it cannot end up in an error message or log
+  line if a gateway answers out of sequence.
+
+### Added
+
+- **`--strap` (experimental): STRAP session key binding (#71).** Some
+  gateways, Cisco Meraki MX among them, accept the SAML login and then
+  refuse the tunnel with `401 Unauthorized` / "Cookie was rejected by
+  server" unless the client proves possession of a key it announced
+  during login. With `--strap`, openconnect-saml creates that key,
+  announces it and passes it to `openconnect` (9.0 or newer), which
+  signs the tunnel request. Needs the `cryptography` package
+  (`pip install 'openconnect-saml[strap]'`). Off by default; tested
+  against `openconnect` only, not against a gateway that enforces STRAP.
+
+### Changed
+
+- `pyotp` is no longer a runtime dependency. Packagers can drop it.
+- **`--user` and a profile's own username are no longer overridden by
+  the top-level `[credentials]`.** If the configuration had a top-level
+  `[credentials]` section (the setup wizard writes one), its account was
+  used for every connection, so a profile for a second organisation
+  logged in with the first organisation's user name, password and TOTP.
+  The top-level account is now only used when no other user is given.
+  Connecting to a named profile also no longer replaces an existing top-level
+  `[credentials]` after a password prompt. If you relied on the old
+  behaviour, remove the `username` from the profile or drop `--user`.
+
+### Fixed
+
+- **A stored TOTP secret is no longer deleted when a code cannot be
+  computed (#70).** pyotp 2.12.0 to 2.12.2 reject secrets shorter than
+  112 bits, which includes the 16-character (80-bit) secrets Microsoft
+  Entra ID hands out. openconnect-saml treated that rejection as a
+  corrupt secret and removed it from the keyring, then pressed "Verify"
+  with an empty code. The secret now always stays in the keyring; an
+  unusable one is reported with an error and the login continues without
+  a code. Leaving the "TOTP secret" prompt empty still disables TOTP for
+  the account (`totp_source = "none"`), but no longer deletes anything.
+  **If your secret was deleted by 0.25.0 or earlier, run once with
+  `--totp-source local` and enter it again at the prompt**; it cannot
+  be recovered from the keyring.
+- TOTP codes are now computed by openconnect-saml itself (RFC 6238,
+  standard library), so secrets of any length the identity provider
+  issues keep working, and secrets pasted with spaces are accepted.
+- **Qt browser no longer crashes with `--proxy` or when the identity
+  provider opens a popup window (#58).** PyQt6 only exposes enum members
+  under their enum type; `QNetworkProxy.HttpProxy`,
+  `QNetworkProxy.Socks5Proxy`, `QWebEnginePage.WebDialog` and
+  `QSizePolicy.Minimum` raised `AttributeError` in the browser
+  subprocess. All four now use the scoped names, which every supported
+  PyQt6 (6.7 and newer) provides. Thanks to @salty-flower for the
+  analysis.
+- **`--route` / `--no-route` (and `routes` / `no_routes` in profiles)
+  work now (#59).** They were passed to `openconnect` as `--route` and
+  `--no-route`, options it does not have, so every connection with
+  routes failed with "unrecognized option". Routes now reach the
+  `vpnc-script` through `openconnect --script`, as `CISCO_SPLIT_INC_*` /
+  `CISCO_SPLIT_EXC_*` variables. IPv6 networks are accepted, invalid
+  networks are rejected before `openconnect` starts, and a `--script`
+  you pass yourself is kept. Needs the `vpnc-script` to be installed;
+  not supported on Windows. See `docs/networking.md`.
+- **A failed TLS handshake is no longer reported as a certificate
+  problem (#63).** `SSLV3_ALERT_HANDSHAKE_FAILURE` and similar errors
+  were answered with the advice to use `--no-cert-check`, which cannot
+  help. The message now names `--ssl-legacy`, and `doctor` gives the
+  same hint.
+- **`--ssl-legacy` now also allows legacy cipher suites** (RSA key
+  exchange, SHA-1 MACs) during the SAML auth phase, not only legacy
+  renegotiation. Gateways that offer nothing else failed the handshake
+  even with the option set.
+- `--ssl-legacy` together with `--no-cert-check` no longer crashes with
+  "Cannot set verify_mode to CERT_NONE when check_hostname is enabled".
+- The help text of `--ssl-legacy` claimed it was forwarded to
+  `openconnect` as `--allow-insecure-crypto`. It never was; the text now
+  says so and how to pass that option yourself.
+- **`--detach` no longer fails silently when `sudo` needs a password
+  (#62).** The detached `openconnect` was started in a new session with
+  its output discarded, where `sudo` has no terminal to ask on, so
+  `connect --detach` returned 0 without a tunnel. openconnect-saml now
+  checks first whether `sudo`/`doas` can start `openconnect` without a
+  password. If not, the password is asked for on the terminal,
+  `openconnect` goes to the background by itself once the tunnel is up,
+  and a failed start is reported with a non-zero exit code. Setups with
+  a `NOPASSWD` rule behave as before. A VPN started this way runs as
+  root, so `disconnect` cannot stop it and prints the `sudo kill PID`
+  command instead. The approach (`openconnect --background` without a
+  new session) is the one @universetraveller proposed in #69.
+- `disconnect` no longer forgets a session it is not allowed to stop
+  and no longer answers "No active session" in that case.
+- **A configuration file that cannot be read is no longer overwritten
+  without a trace.** If `config.toml` had a syntax error or a key this
+  version does not know (for example after a downgrade), it was ignored
+  and the next successful login replaced it with defaults, losing all
+  profiles. The file is now kept next to the new one as
+  `config.toml.unreadable`; fix it and move it back to restore your
+  settings.
+- The configuration file is written to a temporary file and moved into
+  place, so an error while saving can no longer leave it truncated.
+- **`connect --detach` no longer tears the session down the moment it
+  returns.** With `--detach`, a kill switch enabled by `--kill-switch`
+  was removed again as soon as the VPN was in the background, the
+  `on_disconnect` hook and the "disconnected" notification fired at
+  connect time, and the history entry was closed. All of this is now
+  left alone while the detached VPN runs. Note: `disconnect` does not
+  remove a kill switch; run `openconnect-saml killswitch disable` after
+  disconnecting a detached session that was started with `--kill-switch`.
+  `on_disconnect` is not run for detached sessions.
+- `--reconnect` now passes the client certificate (`--cert`,
+  `--cert-key`, or the profile's) and `--no-cert-check` on to
+  `openconnect`. Profiles that need a client certificate failed in
+  reconnect mode, which the systemd service always uses.
+- Qt browser: when no TOTP code (or other credential) is available, the
+  login field is left alone. It was overwritten with an empty value once
+  a second, so a code could not be typed by hand.
+
 ## [0.25.0] – 2026-05-26
+
+Tagged but never published to PyPI or the AUR. Use 0.26.0.
 
 ### Security
 
@@ -69,8 +198,7 @@ and return without confirming tunnel startup.
   finish response carries the VPN **session token**, so running with
   `--log-level DEBUG` (common when troubleshooting) wrote a replayable
   credential to stderr / log files. Both steps now log only a
-  non-sensitive breadcrumb (HTTP status + byte size). Found by the
-  API/auth audit (SEC-01, HIGH).
+  non-sensitive breadcrumb (HTTP status + byte size).
 
 ### Added
 
@@ -480,7 +608,7 @@ plumbing. No breaking changes.
   added in v0.22.2 caught the Windows matrix failure and held back
   every downstream job (`build`, `publish`, `Create GitHub Release`,
   `Trigger AUR update` all `skipped`). v0.22.3 is what actually
-  ships the v0.22.2 changes (issue #19 follow-up + the Copilot
+  ships the v0.22.2 changes (issue #19 follow-up + the
   coverage tests from PR #25) plus the four Windows-specific fixes
   above.
 
@@ -508,8 +636,7 @@ plumbing. No breaking changes.
 
 ### Tests
 
-- **+38 unit tests across 8 modules** (Copilot coverage analysis,
-  PR #25): `version`, `saml_authenticator`, `completion`,
+- **+38 unit tests across 8 modules** (PR #25): `version`, `saml_authenticator`, `completion`,
   `encrypted_backup`, `sessions`, `version_check`, `profile`, and
   `notify` are now at 100% line coverage. Overall coverage 59.5%
   → 61.1%; suite is at 750 tests (was 709).

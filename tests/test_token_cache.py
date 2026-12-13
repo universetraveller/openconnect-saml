@@ -70,6 +70,16 @@ def test_key_isolates_endpoint_account_group_and_profile():
     )
 
 
+def test_strap_always_gets_a_fresh_key_and_keeps_it_out_of_the_cache(vault):
+    key = token_cache.cache_key(host())
+    token_cache.save(key, response("plain"), host())
+    with patch.object(app, "authenticate_to", AsyncMock(return_value=response("bound"))) as auth:
+        result, _ = asyncio.run(app._run(args(strap=True), config.Config()))
+    assert auth.call_args.kwargs["strap"] is True
+    assert result.session_token == "bound"
+    assert token_cache.load(key).response.session_token == "plain"
+
+
 def test_roundtrip_and_delete(vault):
     token_cache.save("key", response(), host())
     restored = token_cache.load("key")

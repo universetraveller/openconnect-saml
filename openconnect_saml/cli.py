@@ -387,9 +387,22 @@ def _add_connection_args(parser):
         action="store_true",
         default=False,
         help=(
-            "Allow legacy / weak SSL renegotiation when talking to the "
-            "VPN gateway. Forwarded to openconnect as --allow-insecure-crypto. "
-            "Needed for some old Cisco appliances; otherwise leave off."
+            "Allow legacy TLS renegotiation and legacy cipher suites during "
+            "the SAML auth phase. Needed for some old Cisco appliances "
+            "(typical symptom: SSLV3_ALERT_HANDSHAKE_FAILURE); otherwise "
+            "leave off. Not forwarded to openconnect: if the tunnel itself "
+            "needs it, pass `-- --allow-insecure-crypto`."
+        ),
+    )
+    connection_group.add_argument(
+        "--strap",
+        dest="strap",
+        action="store_true",
+        default=False,
+        help=(
+            "Experimental: bind the VPN session to a client key (Cisco "
+            "STRAP), which some gateways such as Meraki MX require. Needs "
+            "openconnect 9.0 or newer and the 'cryptography' package."
         ),
     )
     connection_group.add_argument(
