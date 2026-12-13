@@ -135,7 +135,8 @@ def test_detach_reports_only_explicit_certificate_pin_mismatches(diagnostic, cod
 
 
 @pytest.mark.parametrize("result", [0, 7])
-def test_detached_launch_does_not_run_disconnect_hook_on_success(result):
+def test_detached_launch_does_not_run_disconnect_hook_on_success(result, tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     from unittest.mock import AsyncMock
 
     from openconnect_saml import app, config
@@ -156,7 +157,8 @@ def test_detached_launch_does_not_run_disconnect_hook_on_success(result):
     assert cleanup.call_count == (0 if result == 0 else 1)
 
 
-def test_detached_launch_rejects_temporary_kill_switch():
+def test_detached_launch_rejects_temporary_kill_switch(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
     from unittest.mock import AsyncMock
 
     from openconnect_saml import app, config

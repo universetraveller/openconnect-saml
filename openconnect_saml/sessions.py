@@ -19,6 +19,8 @@ mode 0600. Each file contains:
 - ``elevation`` — sudo/doas used for a privileged detached tunnel
 - ``reusable`` — disconnect without logging the VPN session out
 
+For native detached tunnels the launch metadata and OpenConnect PID file
+also survive the launcher. They allow recovery if the ordinary record is lost.
 Stale records (pid no longer running) are pruned on read.
 """
 
@@ -30,6 +32,7 @@ import os
 import re
 import signal
 import subprocess
+import tempfile
 import time
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -44,7 +47,7 @@ APP_NAME = "openconnect-saml"
 
 def _state_dir() -> Path:
     base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(base) / APP_NAME / "sessions"
+    return (Path(base) / APP_NAME / "sessions").resolve()
 
 
 def _safe_name(profile: str) -> str:
@@ -68,6 +71,7 @@ class Session:
     elevation: str = ""
     reusable: bool = False
     interface: str = ""
+    pid_file: str = ""
     started_at: str = field(default_factory=lambda: datetime.now(tz=timezone.utc).isoformat())
 
     @classmethod
@@ -82,12 +86,13 @@ class Session:
             elevation=str(d.get("elevation", "")),
             reusable=d.get("reusable") is True,
             interface=str(d.get("interface", "")),
+            pid_file=str(d.get("pid_file", "")),
             started_at=str(d.get("started_at", "")),
         )
 
 
 def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
+    if pid <= 0 or pid > 2**31 - 1:
         return False
     try:
         os.kill(pid, 0)
@@ -106,56 +111,175 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+class TrackingError(Exception):
+    """Cannot establish exclusive ownership or verify a live tunnel."""
+
+
+class ProfileBusy(Exception):
+    """Another launcher or a running tunnel owns this profile."""
+
+
+@contextlib.contextmanager
+def claim(profile):
+    """Serialize connect attempts before login, including foreground connections."""
+    with contextlib.ExitStack() as stack:
+        if os.name == "posix":
+            import fcntl
+
+            path = session_file(profile).with_suffix(".lock")
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                lock = stack.enter_context(path.open("a"))
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ProfileBusy(profile) from None
+            except OSError as exc:
+                raise TrackingError(str(exc)) from exc
+        if next(_live_sessions(profile, strict=True), None):
+            raise ProfileBusy(profile)
+        yield
+
+
+def _write(path, session):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        staged = Path(tmp.name)
+    try:
+        staged.write_text(json.dumps(asdict(session), separators=(",", ":")))
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def record(session: Session) -> Path:
     """Persist a session record. Creates the state directory if needed."""
     state_dir = _state_dir()
     state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     path = session_file(session.profile)
     try:
-        path.write_text(json.dumps(asdict(session), separators=(",", ":")))
-        with contextlib.suppress(OSError):
-            os.chmod(path, 0o600)
+        _write(path, session)
     except OSError as exc:
         logger.warning("Cannot persist session record", profile=session.profile, error=str(exc))
     return path
 
 
-def load(profile: str) -> Session | None:
-    """Load a single session record by profile, or None if stale / missing."""
-    path = session_file(profile)
-    if not path.exists():
-        return None
+def _read(path):
     try:
-        data = json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError):
+        return Session.from_dict(json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError):
         return None
-    sess = Session.from_dict(data)
-    if not _pid_alive(sess.pid):
-        # Stale — clean up
-        with contextlib.suppress(OSError):
-            path.unlink()
-        return None
-    return sess
+
+
+@contextlib.contextmanager
+def detached_pid_file(session):
+    """Save launch details before the daemon can outlive its launcher."""
+    if session is None:
+        with tempfile.TemporaryDirectory(prefix="openconnect-saml-") as folder:
+            path = Path(folder) / "pid"
+            path.touch(mode=0o600)
+            yield path
+        return
+
+    directory = _state_dir()
+    try:
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=directory, suffix=".pid", delete=False) as tmp:
+            path = Path(tmp.name)
+    except OSError as exc:
+        raise TrackingError(str(exc)) from exc
+    session.pid_file = str(path)
+    try:
+        try:
+            _write(path.with_suffix(".launch"), session)
+        except OSError as exc:
+            raise TrackingError(str(exc)) from exc
+        yield path
+    finally:
+        if not _read_pid(path):
+            _discard_launch(path)
+
+
+def _read_pid(path):
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return 0
+
+
+def _discard_launch(path):
+    with contextlib.suppress(OSError):
+        path.with_suffix(".launch").unlink(missing_ok=True)
+        path.unlink(missing_ok=True)
+
+
+def _matches_tunnel(session):
+    """Never adopt a process solely because it has a recorded PID or server."""
+    try:
+        result = subprocess.run(  # nosec
+            ["ps", "-ww", "-p", str(session.pid), "-o", "comm=,args="],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=3,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    fields = result.stdout.strip().split(None, 1)
+    return (
+        result.returncode == 0
+        and len(fields) == 2
+        and Path(fields[0]).name == "openconnect"
+        and "--cookie-on-stdin" in fields[1].split()
+        and fields[1].endswith(f" --background --pid-file {session.pid_file} --syslog")
+    )
+
+
+def _verified(sess, strict):
+    if not sess.pid_file or _matches_tunnel(sess):
+        return True
+    if strict:
+        raise TrackingError(f"Cannot verify existing VPN process {sess.pid}")
+    logger.warning("Cannot verify detached VPN process", profile=sess.profile, pid=sess.pid)
+    return False
+
+
+def _live_sessions(profile=None, *, strict=False):
+    directory = _state_dir()
+    seen = set()
+    for launch in directory.glob("*.launch"):
+        sess = _read(launch)
+        if not sess or (profile is not None and sess.profile != profile):
+            continue
+        path = launch.with_suffix(".pid")
+        if sess.pid_file != str(path):
+            continue
+        sess.pid = _read_pid(path)
+        if not _pid_alive(sess.pid):
+            if sess.pid or not _pid_alive(sess.parent_pid):
+                _discard_launch(path)
+            continue
+        seen.add(sess.profile)
+        if _verified(sess, strict):
+            yield sess
+
+    paths = [session_file(profile)] if profile is not None else sorted(directory.glob("*.json"))
+    for path in paths:
+        sess = _read(path)
+        if not sess or sess.profile in seen or (profile is not None and sess.profile != profile):
+            continue
+        if not _pid_alive(sess.pid):
+            with contextlib.suppress(OSError):
+                path.unlink()
+        elif _verified(sess, strict):
+            yield sess
+
+
+def load(profile: str) -> Session | None:
+    """Look up a live session, including a detached tunnel missing its JSON record."""
+    return next(_live_sessions(profile), None)
 
 
 def list_active() -> list[Session]:
-    """Return every live session, pruning stale records on the way."""
-    state_dir = _state_dir()
-    if not state_dir.exists():
-        return []
-    sessions: list[Session] = []
-    for path in sorted(state_dir.glob("*.json")):
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, json.JSONDecodeError):
-            continue
-        sess = Session.from_dict(data)
-        if _pid_alive(sess.pid):
-            sessions.append(sess)
-        else:
-            with contextlib.suppress(OSError):
-                path.unlink()
-    return sessions
+    return sorted(_live_sessions(), key=lambda sess: sess.profile)
 
 
 def remove(profile: str) -> bool:
@@ -169,6 +293,8 @@ def remove(profile: str) -> bool:
 
 
 def _signal_session(sess, sig, *, interactive=True):
+    if sess.pid_file and not _matches_tunnel(sess):
+        return False
     try:
         os.kill(sess.pid, sig)
         return True

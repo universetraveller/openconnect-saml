@@ -556,7 +556,7 @@ class TestCollectAllStatuses:
     @patch("openconnect_saml.tui._collect_status_for_pid")
     @patch("openconnect_saml.tui._find_vpn_process")
     def test_one_per_recorded_session(self, mock_find, mock_collect):
-        mock_find.return_value = (4242, "openconnect https://vpn.work")
+        mock_find.return_value = (4242, "openconnect https://vpn.work --pid-file /tmp/work.pid")
         mock_collect.return_value = {"profile": "work", "pid": 4242}
 
         from types import SimpleNamespace
@@ -570,9 +570,7 @@ class TestCollectAllStatuses:
 
             results = _collect_all_statuses()
         assert len(results) == 2
-        # Live cmdline used for the first match (PID matched _find_vpn_process),
-        # the recorded server fallback for the second.
-        assert mock_collect.call_args_list[0].args[1] == "openconnect https://vpn.work"
+        assert mock_collect.call_args_list[0].args[1] == "vpn.work"
         assert mock_collect.call_args_list[1].args[1] == "vpn.home"
 
 

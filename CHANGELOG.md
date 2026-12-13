@@ -28,6 +28,9 @@ and return without confirming tunnel startup.
 
 ### Fixed
 
+- A second connection to an active profile no longer replaces its session
+  record. On macOS/Linux, simultaneous launches are guarded and new detached
+  tunnels remain visible and disconnectable if the profile record is lost.
 - On macOS/Linux, a cached certificate-pin mismatch during detached startup
   triggers one fresh SSO attempt with TLS verification enabled. The replacement
   pin comes from authentication, never from the error message; untrusted

@@ -19,7 +19,7 @@ from prompt_toolkit import HTML
 from prompt_toolkit.shortcuts import radiolist_dialog
 from requests.exceptions import HTTPError, SSLError
 
-from openconnect_saml import config, token_cache
+from openconnect_saml import config, sessions, token_cache
 from openconnect_saml.authenticator import (
     CHROME_MODE,
     HEADLESS_MODE,
@@ -105,6 +105,21 @@ def _tls_error_message(exc, ssl_legacy: bool) -> str:
 def run(args):
     configure_logger(logging.getLogger(), args.log_level)
 
+    if getattr(args, "authenticate", False) or getattr(args, "reset_credentials", False):
+        return _run_connection(args)
+    profile = getattr(args, "profile_name", None) or "default"
+    try:
+        with sessions.claim(profile):
+            return _run_connection(args)
+    except sessions.TrackingError as exc:
+        logger.error("Cannot track VPN session", profile=profile, error=str(exc))
+        return 1
+    except sessions.ProfileBusy:
+        logger.error("VPN profile is already connected or connecting", profile=profile)
+        return 1
+
+
+def _run_connection(args):
     cfg = config.load()
 
     on_error_cmd = getattr(args, "on_error", "") or ""
@@ -315,20 +330,27 @@ def _connect_with_token_refresh(args, cfg, auth_response, selected_profile, **kw
         elevation = ""
         if options.get("detach") and os.name == "posix" and not options.get("no_sudo"):
             elevation = next((prog for prog in ("doas", "sudo") if shutil.which(prog)), "")
+        session = sessions.Session(
+            profile=profile_name or "default",
+            server=host.vpn_url,
+            user=getattr(args, "user", None)
+            or (cfg.credentials.username if cfg.credentials else ""),
+            parent_pid=os.getpid(),
+            controlled=controlled,
+            elevation=elevation,
+            reusable=bool(options["reuse_session"]),
+        )
+
+        def record_pid(pid):
+            session.pid = pid
+            sessions.record(session)
+            args._recorded_session = session
+
         if options.get("detach") and os.name == "posix":
             options["on_certificate_mismatch"] = certificate_changed
-        options.setdefault(
-            "on_pid",
-            lambda pid: _record_session(
-                args,
-                cfg,
-                host,
-                pid,
-                controlled=controlled,
-                elevation=elevation,
-                reusable=bool(options["reuse_session"]),
-            ),
-        )
+            if "on_pid" not in options:
+                options["detached_session"] = session
+        options.setdefault("on_pid", record_pid)
         return run_openconnect(response, host, args.proxy, args.ac_version, extra_args, **options)
 
     rc = connect(auth_response, selected_profile)
@@ -364,32 +386,12 @@ def _connect_with_token_refresh(args, cfg, auth_response, selected_profile, **kw
     return rc
 
 
-def _record_session(args, cfg, host, pid, *, controlled=False, elevation="", reusable=False):
-    from openconnect_saml.sessions import Session, record
-
-    profile_name = getattr(args, "profile_name", None)
-    session = Session(
-        profile=profile_name or "default",
-        server=host.vpn_url,
-        user=getattr(args, "user", None) or (cfg.credentials.username if cfg.credentials else ""),
-        pid=pid,
-        parent_pid=os.getpid(),
-        controlled=controlled,
-        elevation=elevation,
-        reusable=reusable,
-    )
-    record(session)
-    args._recorded_session = session
-
-
 def _clear_recorded_session(args):
-    from openconnect_saml.sessions import load, remove
-
     owned = vars(args).pop("_recorded_session", None)
     if owned is not None:
-        current = load(owned.profile)
+        current = sessions.load(owned.profile)
         if current and (current.pid, current.parent_pid) == (owned.pid, owned.parent_pid):
-            remove(owned.profile)
+            sessions.remove(owned.profile)
 
 
 def _setup_killswitch(args, cfg, selected_profile):
@@ -1157,15 +1159,14 @@ def _run_detached_openconnect(
     wait_seconds=0,
     elevation="",
     on_certificate_mismatch=None,
+    detached_session=None,
 ):
     """Let OpenConnect background itself only after the tunnel is established.
 
     Sudo stays attached during authorization. Startup diagnostics are retained;
     after connecting, OpenConnect writes subsequent messages to the system log.
     """
-    with tempfile.TemporaryDirectory(prefix="openconnect-saml-") as folder:
-        pid_file = Path(folder) / "pid"
-        pid_file.touch(mode=0o600)
+    with sessions.detached_pid_file(detached_session) as pid_file:
         with tempfile.TemporaryFile() as output:
             proc = subprocess.Popen(  # nosec
                 [*command, "--background", "--pid-file", str(pid_file), "--syslog"],
@@ -1280,6 +1281,7 @@ def run_openconnect(
     no_cert_check=False,
     reuse_session=False,
     on_certificate_mismatch=None,
+    detached_session=None,
 ):
     """Spawn the openconnect process.
 
@@ -1380,6 +1382,7 @@ def run_openconnect(
                 wait_seconds=wait_seconds,
                 elevation=superuser_cmd or "",
                 on_certificate_mismatch=on_certificate_mismatch,
+                detached_session=detached_session,
             )
         if reuse_session and os.name == "posix" and not detach:
             from openconnect_saml.tunnel import run as run_tunnel

@@ -195,3 +195,46 @@ class TestKill:
         monkeypatch.setattr(sessions.os, "kill", signal_process)
         assert sessions.kill("work", timeout=0)
         assert signals == [signal.SIGHUP, signal.SIGTERM]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX launch locking")
+def test_duplicate_start_is_blocked_before_login(tmp_state_home, monkeypatch):
+    from openconnect_saml import app
+    from openconnect_saml.cli import create_argparser
+
+    monkeypatch.setattr(app, "_run_connection", lambda args: pytest.fail("unexpected login"))
+    monkeypatch.setattr(app, "configure_logger", lambda *args: None)
+    args = create_argparser().parse_args(["connect", "work", "--detach"])
+    with sessions.claim("work"), sessions.claim("other"):
+        assert app.run(args) == 1
+    sessions.record(_make(pid=os.getpid()))
+    assert app.run(args) == 1
+    assert sessions.load("work").pid == os.getpid()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX detached startup")
+def test_recovery_refuses_unrelated_process(tmp_state_home, monkeypatch):
+    from types import SimpleNamespace
+
+    sess = _make(parent_pid=os.getpid())
+    with sessions.detached_pid_file(sess) as path:
+        path.write_text(str(os.getpid()))
+    # A different OpenConnect instance now has the old daemon's PID.
+    other = "openconnect openconnect --cookie-on-stdin --background --pid-file /other --syslog"
+    monkeypatch.setattr(
+        sessions.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=0, stdout=other)
+    )
+    sent = []
+    monkeypatch.setattr(sessions.os, "kill", lambda pid, sig: sent.append(sig) if sig else None)
+    assert not sessions.kill("work")
+    assert not sent
+    with pytest.raises(sessions.TrackingError), sessions.claim("work"):
+        pytest.fail("cannot safely start a second tunnel")
+
+
+def test_failed_launch_leaves_no_recovery_files(tmp_state_home):
+    with sessions.detached_pid_file(_make(parent_pid=os.getpid())) as path:
+        assert sessions.list_active() == []
+        assert path.exists()
+    assert not path.exists()
+    assert not path.with_suffix(".launch").exists()

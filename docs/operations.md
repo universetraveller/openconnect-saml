@@ -56,6 +56,12 @@ confirmation. Startup errors are reported with a nonzero exit status.
 `--wait SECONDS` limits this startup wait; zero adds no deadline.
 Subsequent OpenConnect messages go to the system log.
 
+Closing the terminal after `--detach` leaves the tunnel running. From another
+terminal, use the same launcher and profile to run `sessions list` or
+`disconnect PROFILE`. A second `connect` for an active profile exits before
+login. On macOS/Linux this also covers simultaneous startup attempts. Use
+separate profile names for simultaneous tunnels.
+
 Cached-token reuse and `disconnect` preservation also apply to detached
 connections on macOS/Linux. `disconnect PROFILE --logout` explicitly logs out.
 A root-owned background tunnel may require local sudo/doas authorization
@@ -85,15 +91,17 @@ openconnect-saml groups remove office
 flow with `--detach`, including saved browser settings, credentials, and
 routes. The detached lifecycle limits described above also apply to groups.
 
-Session state lives under
-`$XDG_STATE_HOME/openconnect-saml/sessions/<profile>.json` (mode
-`0600`). The files only carry metadata — profile name, server,
-username, openconnect pid, start timestamp — never any secrets.
+Session state lives in `$XDG_STATE_HOME/openconnect-saml/sessions/`
+(by default `~/.local/state/openconnect-saml/sessions/`). The profile record
+contains connection metadata, including the username and PID. VPN cookies
+are kept out of these files.
 
-`status` automatically picks up recorded sessions, so the TUI / GUI
-both surface the same view regardless of whether you're attached to
-the connect process or not.
-
+For new detached tunnels on macOS/Linux, the launcher saves startup details
+and OpenConnect's PID file alongside the profile record. If the profile record
+is lost, `status`, `sessions list` and `disconnect` can still find the tunnel.
+The launcher checks the executable and the unique PID file argument with
+`ps` before signaling it. Keep the state directory in place while connected.
+Tunnels started by older versions need their original profile record.
 
 ## Auto-reconnect
 
