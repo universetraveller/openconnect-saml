@@ -27,6 +27,23 @@ no_routes = ["192.168.0.0/16"]
 
 CIDR validity is checked by `openconnect-saml config validate`.
 
+How it works: `openconnect` has no route options of its own. Routes are
+set up by the `vpnc-script` it runs, which reads them from
+`CISCO_SPLIT_INC_*` / `CISCO_SPLIT_EXC_*` variables. openconnect-saml
+passes `--script` with those variables in front of the script, so:
+
+- `--route` **replaces** the include list pushed by the gateway (only
+  the listed networks go through the tunnel), and `--no-route` replaces
+  the pushed exclude list. IPv4 and IPv6 networks are both accepted.
+  With `--route`, an address family you list no network for is not
+  routed through the tunnel at all.
+- The `vpnc-script` must be installed (package `vpnc-scripts`; Homebrew
+  installs it with `openconnect`). If it is somewhere unusual, pass it
+  yourself after the separator: `-- --script /path/to/vpnc-script`. A
+  `--script` of your own is kept and receives the same variables.
+- Not supported on Windows, where the options are ignored with a
+  warning.
+
 ## Kill-switch
 
 Blocks every outbound connection except to the VPN server, loopback,
@@ -116,13 +133,23 @@ openconnect-saml --server vpn.example.com --proxy socks5://proxy.local:1080
 
 ## SSL / TLS legacy compatibility
 
-Some older Cisco appliances need legacy SSL renegotiation:
+Some older Cisco appliances only offer TLS settings that current Python
+and OpenSSL refuse by default. The login then fails with
+`SSLV3_ALERT_HANDSHAKE_FAILURE` before any certificate is checked, so
+`--no-cert-check` makes no difference. Use `--ssl-legacy` instead:
 
 ```bash
 openconnect-saml --server vpn.example.com --ssl-legacy
 ```
 
-This sets `OP_LEGACY_SERVER_CONNECT` on the SSL context (Python ≥ 3.12).
+For the SAML auth phase this allows unsafe legacy renegotiation
+(`OP_LEGACY_SERVER_CONNECT`) and the cipher suites Python leaves out by
+default (RSA key exchange, SHA-1 MACs). Certificates are still verified
+unless you also pass `--no-cert-check`. The option is not forwarded to
+`openconnect`; if the tunnel itself needs it, add
+`-- --allow-insecure-crypto`.
+
+To see what a gateway offers: `openssl s_client -connect vpn.example.com:443`.
 
 ## Self-signed certificates: `--no-cert-check`
 

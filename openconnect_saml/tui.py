@@ -233,13 +233,9 @@ def _collect_status():
         # Pick the active session whose profile matches the config's
         # active_profile, if any; otherwise the first.
         sess = next((s for s in active if s.profile == cfg.active_profile), active[0])
-        cmdline = ""
-        proc = _find_vpn_process()
-        if proc and proc[0] == sess.pid:
-            cmdline = proc[1]
-        return _collect_status_for_pid(
-            sess.pid, cmdline or sess.server, profile=sess.profile, user=sess.user
-        )
+        # Native detached commands end in a PID file path, which the
+        # command line heuristic can mistake for a server address.
+        return _collect_status_for_pid(sess.pid, sess.server, profile=sess.profile, user=sess.user)
 
     proc = _find_vpn_process()
     if not proc:
@@ -257,15 +253,10 @@ def _collect_all_statuses():
     """Return one status dict per active recorded session."""
     from openconnect_saml import sessions as _sessions
 
-    out: list[dict] = []
-    proc = _find_vpn_process()
-    pid_to_cmdline: dict[int, str] = {}
-    if proc:
-        pid_to_cmdline[proc[0]] = proc[1]
-    for sess in _sessions.list_active():
-        cmdline = pid_to_cmdline.get(sess.pid, sess.server)
-        out.append(_collect_status_for_pid(sess.pid, cmdline, profile=sess.profile, user=sess.user))
-    return out
+    return [
+        _collect_status_for_pid(sess.pid, sess.server, profile=sess.profile, user=sess.user)
+        for sess in _sessions.list_active()
+    ]
 
 
 def _plain_output() -> bool:

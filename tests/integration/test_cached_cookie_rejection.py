@@ -304,6 +304,10 @@ def test_real_tunnel_reuses_cookie_after_disconnect_and_refreshes_after_logout(
                 if detach:
                     output, _ = proc.communicate(timeout=20)
                     assert proc.returncode == 0, output.decode(errors="replace")
+                    if action == "disconnect":
+                        # Lose the profile record after launcher exit, then
+                        # disconnect in a separate process as a second terminal would.
+                        (tmp_path / "state/openconnect-saml/sessions/default.json").unlink()
                 if action == "ctrl-c" and not detach:
                     proc.send_signal(signal.SIGINT)
                 else:
@@ -446,6 +450,13 @@ def test_native_detach_reports_startup_result_and_tracks_background_pid(
                     time.sleep(0.02)
                 assert connected.is_set() and ready.exists()
                 assert not closed.is_set()
+                # A different terminal can still see and stop the original
+                # daemon after losing the launcher's normal profile record.
+                sessions.session_file("test").unlink()
+                assert sessions.list_active() == [record]
+                assert sessions.load("test") == record
+                with pytest.raises(sessions.ProfileBusy), sessions.claim("test"):
+                    pytest.fail("duplicate launch was accepted")
                 assert sessions.kill("test", timeout=3)
                 assert closed.wait(timeout=3)
     finally:

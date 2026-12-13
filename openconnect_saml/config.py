@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import binascii
-import contextlib
 import enum
 import os
 from collections.abc import Callable
@@ -12,10 +10,11 @@ from urllib.parse import urlparse, urlunparse
 import attr
 import keyring
 import keyring.errors
-import pyotp
 import structlog
 import toml
 import xdg.BaseDirectory
+
+from openconnect_saml.totp import totp_now
 
 logger = structlog.get_logger()
 
@@ -66,16 +65,27 @@ def config_path() -> Path:
     return Path(fallback) / APP_NAME / "config.toml"
 
 
+# Set by ``load`` when the config file exists but could not be read, so that
+# ``save`` keeps it as a backup instead of silently replacing it.
+_unreadable_path: Path | None = None
+
+
 def load():
+    global _unreadable_path
     path = _read_path()
     if path is None or not path.exists():
         return Config()
     with path.open() as config_file:
         try:
-            return Config.from_dict(toml.load(config_file))
+            loaded = Config.from_dict(toml.load(config_file))
+            _unreadable_path = None
+            return loaded
         except Exception:
+            _unreadable_path = path
             logger.error(
-                "Could not load configuration file, ignoring",
+                "Could not load configuration file, continuing without it. "
+                "The file is left untouched; if new settings are saved it is "
+                "kept next to them with the suffix .unreadable",
                 path=path,
                 exc_info=True,
             )
@@ -83,14 +93,29 @@ def load():
 
 
 def save(config):
-    path = _write_path()
+    """Write the configuration file, replacing it in one step.
+
+    The new content goes to a temporary file first, so a failure while
+    writing never leaves a truncated configuration behind.
+    """
+    global _unreadable_path
+    path = Path(os.path.realpath(_write_path()))  # keep a symlinked config a symlink
+    tmp = path.with_name(path.name + ".tmp")
     try:
-        path.touch(mode=0o600)
-        path.chmod(0o600)
-        with path.open("w") as config_file:
-            toml.dump(config.as_dict(), config_file)
+        content = toml.dumps(config.as_dict())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+        with os.fdopen(fd, "w") as config_file:
+            config_file.write(content)
+        tmp.chmod(0o600)
+        if _unreadable_path is not None and path.exists() and path.samefile(_unreadable_path):
+            backup = path.with_name(path.name + ".unreadable")
+            os.replace(path, backup)
+            logger.warning("Kept the unreadable configuration file", backup=str(backup))
+        os.replace(tmp, path)
+        _unreadable_path = None
     except Exception:
         logger.error("Could not save configuration file", path=path, exc_info=True)
+        tmp.unlink(missing_ok=True)
 
 
 @attr.s
@@ -253,46 +278,41 @@ class Credentials(ConfigNode):
 
         if self._totp_secret:
             try:
-                return pyotp.TOTP(self._totp_secret).now()
-            except (binascii.Error, ValueError) as exc:
+                return totp_now(self._totp_secret)
+            except ValueError as exc:
                 logger.warning(
-                    "Corrupt TOTP secret in memory (#143), ignoring. "
-                    "You will be prompted to re-enter it.",
+                    "Invalid TOTP secret entered, ignoring. You will be prompted to re-enter it.",
                     error=str(exc),
                 )
                 self._totp_secret = None
                 return None
-            except Exception:
-                logger.warning("Invalid TOTP secret in memory, ignoring")
-                return None
 
         try:
             totpsecret = keyring.get_password(APP_NAME, "totp/" + self.username)
-            if totpsecret:
-                try:
-                    return pyotp.TOTP(totpsecret).now()
-                except (binascii.Error, ValueError) as exc:
-                    # Corrupt / non-base32 secret — auto-purge so subsequent
-                    # runs don't keep re-warning + re-prompting (the most
-                    # common cause is a previous empty-input prompt that
-                    # stored "" and now fails to decode).
-                    logger.warning(
-                        "Corrupt TOTP secret in keyring (#143), purging it. "
-                        "If you actually use TOTP, re-enter when next prompted.",
-                        error=str(exc),
-                    )
-                    with contextlib.suppress(keyring.errors.KeyringError):
-                        keyring.delete_password(APP_NAME, "totp/" + self.username)
-                    return None
-                except Exception:
-                    logger.warning("Invalid TOTP secret in keyring, purging it.")
-                    with contextlib.suppress(keyring.errors.KeyringError):
-                        keyring.delete_password(APP_NAME, "totp/" + self.username)
-                    return None
-            return None
         except keyring.errors.KeyringError:
             logger.info("Cannot retrieve saved totp info from keyring.")
             return ""
+        if not totpsecret:
+            return None
+        try:
+            return totp_now(totpsecret)
+        except ValueError as exc:
+            # Never delete the stored secret here: a secret that cannot be
+            # used right now is still the user's only copy.
+            logger.error(
+                "The TOTP secret stored in the keyring could not be used and was "
+                "left in place. Replace it with `--reset-credentials` followed by "
+                "a new login, or pick another `--totp-source`.",
+                error=str(exc),
+            )
+            return None
+
+    def has_stored_totp_secret(self):
+        """True if a non-empty TOTP secret is stored in the keyring."""
+        try:
+            return bool(keyring.get_password(APP_NAME, "totp/" + self.username))
+        except keyring.errors.KeyringError:
+            return False
 
     @totp.setter
     def totp(self, value):
